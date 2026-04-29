@@ -25,15 +25,17 @@ const uint8_t PIN_POT_WIPER = A0; // Analog A0
 
 // --- EEPROM SETTINGS ---
 // Memory map calculation:
-// Magic Byte: 1 byte
-// Palette: 16 colors * (3 RGB + 8 chars for name + 1 isDefined) = 192 bytes
-// Profiles: 8 profiles * (8 strips group idx + 8 group palette idx + 1 isDefined) = 136 bytes
-// Total = 329 bytes (ATmega32U4 has 1KB EEPROM)
+// Magic Byte: 1 byte (Addr 0)
+// Palette: 16 colors * (3 RGB + 13 chars for name + 1 isDefined) = 272 bytes (Addr 1 - 272)
+// Profiles: 8 profiles * (8 strips group idx + 8 group palette idx + 1 isDefined + 17 chars name) = 272 bytes (Addr 300 - 571)
+// MiscConfig: 3 bytes (Addr 600 - 602)
+// Total = 548 bytes (ATmega32U4 has 1KB EEPROM)
 
 const int EEPROM_ADDR_MAGIC = 0;
-const uint8_t EEPROM_MAGIC_BYTE = 0xAB; // Changed to trigger re-init to clear corrupted names
+const uint8_t EEPROM_MAGIC_BYTE = 0xAC; // Changed to trigger re-init and clear corrupted Profile 4
 const int EEPROM_ADDR_PALETTE = 1;
 const int EEPROM_ADDR_PROFILES = 300;
+const int EEPROM_ADDR_MISC = 600;
 
 const uint8_t NUM_PALETTE = 16;
 const uint8_t NUM_PROFILES = 8;
@@ -69,6 +71,15 @@ uint8_t lastPrevState = HIGH;
 uint8_t lastNextState = HIGH;
 bool isPreviewingPalette = false; // true = palette preview, false = profile preview (TDM)
 uint8_t prv_r = 0, prv_g = 0, prv_b = 0; // For software PWM preview
+bool isPreviewingStrobe = false;
+unsigned long lastProfileSwitchTime = 0;
+bool pendingProfileSave = false;
+
+struct MiscConfig {
+  uint8_t strobeFreq;     // Hz
+  uint8_t strobeDuty;     // %
+  uint8_t defaultProfile; // 0-7
+} miscConfig;
 
 // Setup WebUSB
 WebUSB WebUSBSerial(1 /* https:// */, "hmkrl.github.io/ota");
@@ -93,10 +104,19 @@ void loadFromEEPROM() {
       profiles[p].isDefined = (p == 0) ? 1 : 0; // Default only profile 0 defined
       sprintf(profiles[p].name, "Profile %d", p);
     }
+    miscConfig.strobeFreq = 20;
+    miscConfig.strobeDuty = 60;
+    miscConfig.defaultProfile = 0;
     saveToEEPROM();
   } else {
     EEPROM.get(EEPROM_ADDR_PALETTE, palette);
     EEPROM.get(EEPROM_ADDR_PROFILES, profiles);
+    EEPROM.get(EEPROM_ADDR_MISC, miscConfig);
+    if (miscConfig.strobeFreq == 0 || miscConfig.strobeFreq > 100 || miscConfig.strobeDuty == 0 || miscConfig.strobeDuty > 100 || miscConfig.defaultProfile >= NUM_PROFILES) {
+      miscConfig.strobeFreq = 20;
+      miscConfig.strobeDuty = 60;
+      miscConfig.defaultProfile = 0;
+    }
   }
 }
 
@@ -104,6 +124,7 @@ void saveToEEPROM() {
   EEPROM.write(EEPROM_ADDR_MAGIC, EEPROM_MAGIC_BYTE);
   EEPROM.put(EEPROM_ADDR_PALETTE, palette);
   EEPROM.put(EEPROM_ADDR_PROFILES, profiles);
+  EEPROM.put(EEPROM_ADDR_MISC, miscConfig);
 }
 
 void parseHexColor(String hexStr, uint8_t* r, uint8_t* g, uint8_t* b) {
@@ -162,6 +183,12 @@ void sendProfileToWeb(uint8_t pIdx) {
   WebUSBSerial.flush();
 }
 
+void sendMiscToWeb() {
+  String msg = "MSC:" + String(miscConfig.strobeFreq) + "," + String(miscConfig.strobeDuty) + "," + String(miscConfig.defaultProfile);
+  WebUSBSerial.println(msg);
+  WebUSBSerial.flush();
+}
+
 // --- CORE LOGIC ---
 
 void setup() {
@@ -183,6 +210,7 @@ void setup() {
   pinMode(PIN_SW_NEXT, INPUT_PULLUP);
   
   loadFromEEPROM();
+  currentProfileIdx = miscConfig.defaultProfile;
 
   if (digitalRead(PIN_SW_MODE) == LOW) {
     configMode = true;
@@ -277,6 +305,7 @@ void processWebUSBCommand(String cmd) {
         sendProfileToWeb(i);
         delay(20);
     }
+    sendMiscToWeb();
   } 
   else if (cmd.startsWith("PRV_PAL:")) {
     // Preview single color on all strips. Format: PRV_PAL:hex
@@ -348,6 +377,20 @@ void processWebUSBCommand(String cmd) {
       logDebug("Rx Prf " + String(pIdx));
     }
   }
+  else if (cmd.startsWith("SAV_MSC:")) {
+    String data = cmd.substring(8);
+    int c1 = data.indexOf(',');
+    int c2 = data.indexOf(',', c1 + 1);
+    if (c1 > 0 && c2 > 0) {
+      miscConfig.strobeFreq = data.substring(0, c1).toInt();
+      miscConfig.strobeDuty = data.substring(c1 + 1, c2).toInt();
+      miscConfig.defaultProfile = data.substring(c2 + 1).toInt();
+      logDebug("Rx Misc");
+    }
+  }
+  else if (cmd.startsWith("PRV_STR:")) {
+    isPreviewingStrobe = (cmd.substring(8).toInt() == 1);
+  }
   else if (cmd == "COMMIT_EEPROM") {
     saveToEEPROM();
     WebUSBSerial.println("OK:SAVED");
@@ -357,6 +400,13 @@ void processWebUSBCommand(String cmd) {
 
 void loop() {
   unsigned long currentMillis = millis();
+
+  bool strobeActive = true;
+  if ((!configMode && digitalRead(PIN_SW_STROBE) == LOW) || (configMode && isPreviewingStrobe)) { 
+    uint32_t periodMs = 1000 / (miscConfig.strobeFreq > 0 ? miscConfig.strobeFreq : 1);
+    uint32_t onTimeMs = (periodMs * miscConfig.strobeDuty) / 100;
+    if ((currentMillis % periodMs) >= onTimeMs) strobeActive = false;
+  }
 
   if (configMode) {
     if (WebUSBSerial.available()) {
@@ -370,12 +420,6 @@ void loop() {
     if (currentMillis - lastDebounceTime > 50) {
       if ((prevState == LOW && lastPrevState == HIGH) || 
           (nextState == LOW && lastNextState == HIGH)) {
-        
-        // Soft reset
-        // To use WDT hardware reset, uncomment the <avr/wdt.h> include at the top and the lines below:
-        // wdt_enable(WDTO_15MS);
-        // while(1);
-        
         void(* resetFunc) (void) = 0;
         resetFunc();
       }
@@ -384,23 +428,15 @@ void loop() {
       lastDebounceTime = currentMillis;
     }
 
-    // If we are not actively previewing a specific palette color, show the current profile
-    // Note: PRV_PAL will override this because TDM will clear pins. 
-    // To handle this nicely, we only run TDM if we haven't received a PRV_PAL recently.
     if (!isPreviewingPalette) {
-      runTDM(true, 0xFF, currentProfileIdx); 
+      runTDM(strobeActive, 0xFF, currentProfileIdx); 
     } else {
-      // PREVIEW PALETTE CONTINUOUSLY using Software PWM
-      runSoftwarePWM(prv_r, prv_g, prv_b, 2550);
+      if (strobeActive) runSoftwarePWM(prv_r, prv_g, prv_b, 2550);
+      else { setStrips(0); runSoftwarePWM(0, 0, 0, 2550); }
     }
   } 
   else {
     // NORMAL MODE
-    bool strobeActive = true;
-    if (digitalRead(PIN_SW_STROBE) == LOW) { 
-      if ((currentMillis % 50) >= 30) strobeActive = false;
-    }
-
     uint8_t modeState = digitalRead(PIN_SW_MODE);
     uint8_t prevState = digitalRead(PIN_SW_PREV);
     uint8_t nextState = digitalRead(PIN_SW_NEXT);
@@ -416,6 +452,8 @@ void loop() {
           if(profiles[nextIdx].isDefined) break;
         }
         currentProfileIdx = nextIdx;
+        lastProfileSwitchTime = currentMillis;
+        pendingProfileSave = true;
       }
       if (nextState == LOW && lastNextState == HIGH) {
         uint8_t nextIdx = currentProfileIdx;
@@ -424,11 +462,22 @@ void loop() {
           if(profiles[nextIdx].isDefined) break;
         }
         currentProfileIdx = nextIdx;
+        lastProfileSwitchTime = currentMillis;
+        pendingProfileSave = true;
       }
       lastModeState = modeState;
       lastPrevState = prevState;
       lastNextState = nextState;
       lastDebounceTime = currentMillis;
+    }
+
+    if (pendingProfileSave && (currentMillis - lastProfileSwitchTime >= 3000)) {
+      if (miscConfig.defaultProfile != currentProfileIdx) {
+        miscConfig.defaultProfile = currentProfileIdx;
+        EEPROM.put(EEPROM_ADDR_MISC, miscConfig);
+        logDebug("Auto-saved default profile");
+      }
+      pendingProfileSave = false;
     }
 
     uint8_t wiperMask = 0xFF;
@@ -438,7 +487,7 @@ void loop() {
       if (step < NUM_STRIPS) wiperMask = (1 << (step + 1)) - 1;
       else wiperMask = ~((1 << ((step - NUM_STRIPS) + 1)) - 1);
     }
-
+    
     runTDM(strobeActive, wiperMask, currentProfileIdx);
   }
 }

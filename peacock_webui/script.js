@@ -8,7 +8,7 @@ const ARDUINO_VID = 0x1B4F; // SparkFun Pro Micro
 let usbDevice = null;
 let endpointIn = -1;
 let endpointOut = -1;
-let isVerbose = false;
+let isVerbose = true;
 
 // Data Model (Default values)
 let palettes = Array(NUM_PALETTE).fill().map(() => ({ hex: "000000", name: "None", isDefined: 0 }));
@@ -18,19 +18,24 @@ let profiles = Array(NUM_PROFILES).fill().map((_, i) => ({
   groupColors: Array(NUM_STRIPS).fill(0),
   isDefined: 0
 }));
+let miscConfig = { freq: 20, duty: 60, defProfile: 0 };
 
 // ======================== UI Logic ========================
 
 function switchTab(tab) {
   document.getElementById('content-palette').classList.toggle('hidden', tab !== 'palette');
   document.getElementById('content-profiles').classList.toggle('hidden', tab !== 'profiles');
+  document.getElementById('content-misc').classList.toggle('hidden', tab !== 'misc');
 
   document.getElementById('tab-palette').className = `flex-1 py-4 text-center transition-colors ${tab === 'palette' ? 'tab-active' : 'tab-inactive bg-gray-100'}`;
   document.getElementById('tab-profiles').className = `flex-1 py-4 text-center transition-colors ${tab === 'profiles' ? 'tab-active' : 'tab-inactive bg-gray-100'}`;
+  document.getElementById('tab-misc').className = `flex-1 py-4 text-center transition-colors ${tab === 'misc' ? 'tab-active' : 'tab-inactive bg-gray-100'}`;
 
   if (tab === 'profiles') {
     updateProfileColorSelectors();
     loadProfileUI();
+  } else if (tab === 'misc') {
+    updateMiscUI();
   }
 }
 
@@ -154,8 +159,28 @@ function updateProfileName(val) {
 
 function updateProfileSelectLabels() {
   const sel = document.getElementById('profileSelect');
+  const defSel = document.getElementById('defaultProfileSelect');
+  
+  if (defSel) defSel.innerHTML = '';
+
   for (let i = 0; i < NUM_PROFILES; i++) {
-    sel.options[i].text = profiles[i].isDefined ? profiles[i].name : `${profiles[i].name} (未啟用)`;
+    const text = profiles[i].isDefined ? profiles[i].name : `${profiles[i].name} (未啟用)`;
+    sel.options[i].text = text;
+    if (defSel) {
+      defSel.options.add(new Option(`${i}: ` + text, i));
+    }
+  }
+  
+  if (defSel) defSel.value = miscConfig.defProfile;
+}
+
+function updateMiscUI() {
+  document.getElementById('strobeFreq').value = miscConfig.freq;
+  document.getElementById('valStrobeFreq').innerText = miscConfig.freq;
+  document.getElementById('strobeDuty').value = miscConfig.duty;
+  document.getElementById('valStrobeDuty').innerText = miscConfig.duty;
+  if (document.getElementById('defaultProfileSelect')) {
+    document.getElementById('defaultProfileSelect').value = miscConfig.defProfile;
   }
 }
 
@@ -336,6 +361,22 @@ function parseIncomingData(data) {
     logDebug(data.substring(4), "MCU");
     return;
   }
+  
+  if (data.startsWith("MSC:")) {
+    const parts = data.substring(4).split(',');
+    if (parts.length >= 3) {
+      miscConfig.freq = parseInt(parts[0], 10);
+      miscConfig.duty = parseInt(parts[1], 10);
+      miscConfig.defProfile = parseInt(parts[2], 10);
+    }
+    updateMiscUI();
+    return;
+  }
+  if (data.startsWith("OK:SAVED")) {
+    logDebug("Settings saved to EEPROM.", "SYS");
+    alert("所有的設定已成功寫入晶片 EEPROM！");
+    return;
+  }
 
   logDebug(data, "RX");
 
@@ -438,6 +479,27 @@ async function previewCurrentProfile() {
 async function saveCurrentProfile() {
   await previewCurrentProfile();
   await sendCmd("COMMIT_EEPROM\n");
+}
+
+async function saveMisc() {
+  miscConfig.freq = parseInt(document.getElementById('strobeFreq').value, 10);
+  miscConfig.duty = parseInt(document.getElementById('strobeDuty').value, 10);
+  miscConfig.defProfile = parseInt(document.getElementById('defaultProfileSelect').value, 10);
+  
+  if (usbDevice) {
+    await sendCmd(`SAV_MSC:${miscConfig.freq},${miscConfig.duty},${miscConfig.defProfile}\n`);
+    await sendCmd("COMMIT_EEPROM\n");
+  }
+}
+
+async function previewStrobe(state) {
+  if (usbDevice) {
+    const f = document.getElementById('strobeFreq').value;
+    const d = document.getElementById('strobeDuty').value;
+    const p = document.getElementById('defaultProfileSelect').value;
+    await sendCmd(`SAV_MSC:${f},${d},${p}\n`);
+    await sendCmd(`PRV_STR:${state}\n`);
+  }
 }
 
 // Bind events
