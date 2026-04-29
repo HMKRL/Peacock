@@ -70,7 +70,7 @@ function initUI() {
     sCont.innerHTML += `
       <div class="flex justify-between items-center bg-white p-2 rounded border border-gray-100 text-sm">
         <label class="font-medium text-gray-600">實體燈條 ${i}</label>
-        <select id="stripGroup${i}" class="border border-gray-300 rounded p-1 w-32 bg-gray-50 focus:border-indigo-500 outline-none">
+        <select id="stripGroup${i}" class="border border-gray-300 rounded p-1 w-32 bg-gray-50 focus:border-indigo-500 outline-none" onchange="previewCurrentProfile()">
           ${Array.from({ length: NUM_STRIPS }, (_, j) => `<option value="${j}">群組 ${j}</option>`).join('')}
         </select>
       </div>`;
@@ -78,8 +78,26 @@ function initUI() {
     gcCont.innerHTML += `
       <div class="flex justify-between items-center bg-white p-2 rounded border border-gray-100 text-sm">
         <label class="font-medium text-gray-600">分色群組 ${i}</label>
-        <select id="groupColor${i}" class="border border-indigo-200 rounded p-1 w-32 profile-color-select bg-indigo-50 focus:border-indigo-500 font-medium outline-none"></select>
+        <select id="groupColor${i}" class="border border-indigo-200 rounded p-1 w-32 profile-color-select bg-indigo-50 focus:border-indigo-500 font-medium outline-none" onchange="previewCurrentProfile()"></select>
       </div>`;
+  }
+  renderFanPreview();
+}
+
+function renderFanPreview() {
+  const container = document.getElementById('fanPreviewContainer');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const angles = [-70, -50, -30, -10, 10, 30, 50, 70];
+
+  for (let i = 0; i < NUM_STRIPS; i++) {
+    container.innerHTML += `
+      <div class="absolute w-3 h-28 rounded-full border border-gray-400 transition-all duration-300"
+           id="previewStrip${i}"
+           style="bottom: -5px; transform-origin: bottom center; transform: rotate(${angles[i]}deg) translateY(-60px);">
+      </div>
+    `;
   }
 }
 
@@ -108,7 +126,7 @@ function syncHexToColor(i, val) {
   }
 }
 
-function toggleCurrentProfile() {
+function toggleCurrentProfile(skipPreview = false) {
   const pIdx = document.getElementById('profileSelect').value;
   profiles[pIdx].isDefined = document.getElementById('profileDefToggle').checked ? 1 : 0;
 
@@ -123,6 +141,9 @@ function toggleCurrentProfile() {
     editArea.classList.add('grayscale');
   }
   updateProfileSelectLabels();
+  if (!skipPreview) {
+    previewCurrentProfile();
+  }
 }
 
 function updateProfileName(val) {
@@ -156,15 +177,38 @@ function loadProfileUI() {
   const prof = profiles[pIdx];
 
   document.getElementById('profileNameInput').value = prof.name;
-
   document.getElementById('profileDefToggle').checked = prof.isDefined === 1;
-  toggleCurrentProfile();
 
   for (let i = 0; i < NUM_STRIPS; i++) {
     document.getElementById(`stripGroup${i}`).value = prof.stripGroups[i];
     document.getElementById(`groupColor${i}`).value = prof.groupColors[i];
   }
+
+  toggleCurrentProfile(true);
+
+  updateVisualPreview();
   sendCmd(`SET_PRF:${pIdx}\n`); // Live preview for this profile
+}
+
+function updateVisualPreview() {
+  const pIdx = document.getElementById('profileSelect').value;
+  if (!profiles[pIdx]) return;
+  const prof = profiles[pIdx];
+
+  for (let i = 0; i < NUM_STRIPS; i++) {
+    const stripEl = document.getElementById(`previewStrip${i}`);
+    if (stripEl) {
+      const gIdx = prof.stripGroups[i];
+      const palIdx = prof.groupColors[gIdx];
+      let color = "#e5e7eb"; // default gray
+      if (prof.isDefined && palettes[palIdx] && palettes[palIdx].isDefined) {
+        color = "#" + palettes[palIdx].hex;
+      }
+      stripEl.style.backgroundColor = color;
+      stripEl.style.boxShadow = prof.isDefined ? `0 0 10px ${color}` : 'none';
+      stripEl.style.borderColor = prof.isDefined ? color : '#9ca3af';
+    }
+  }
 }
 
 // --- Debug Display Logic ---
@@ -369,7 +413,7 @@ async function savePalette() {
   updateProfileColorSelectors();
 }
 
-async function saveCurrentProfile() {
+async function previewCurrentProfile() {
   const pIdx = document.getElementById('profileSelect').value;
   let groups = [], colors = [];
 
@@ -383,8 +427,16 @@ async function saveCurrentProfile() {
   let isDef = profiles[pIdx].isDefined ? 1 : 0;
   let name = profiles[pIdx].name || `Profile ${pIdx}`;
 
-  await sendCmd(`SAV_PRF:${pIdx}:${isDef}:${name}:${groups.join(',')}|${colors.join(',')}\n`);
-  await new Promise(r => setTimeout(r, 20));
+  updateVisualPreview();
+
+  if (usbDevice) {
+    await sendCmd(`SAV_PRF:${pIdx}:${isDef}:${name}:${groups.join(',')}|${colors.join(',')}\n`);
+    await sendCmd(`SET_PRF:${pIdx}\n`);
+  }
+}
+
+async function saveCurrentProfile() {
+  await previewCurrentProfile();
   await sendCmd("COMMIT_EEPROM\n");
 }
 
