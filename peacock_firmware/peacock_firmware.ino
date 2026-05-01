@@ -10,18 +10,18 @@
 // #include <avr/wdt.h> // Uncomment for WDT hardware reset
 
 // --- PIN DEFINITIONS ---
-const uint8_t PIN_PWM_R = 3;
-const uint8_t PIN_PWM_G = 5;
+const uint8_t PIN_PWM_R = 5;
+const uint8_t PIN_PWM_G = 3;
 const uint8_t PIN_PWM_B = 6;
 
 const uint8_t NUM_STRIPS = 8;
-const uint8_t stripPins[NUM_STRIPS] = {15, 14, 16, 10, 9, 8, 7, 4};
+const uint8_t stripPins[NUM_STRIPS] = {10, 16, 14, 15, 18, 19, 20, 21};
 
-const uint8_t PIN_SW_STROBE = 2; // Lock switch
-const uint8_t PIN_SW_MODE = 21;  // Touch switch (Hold on boot for setup)
-const uint8_t PIN_SW_PREV = 20;  // Touch switch (Profile Prev)
-const uint8_t PIN_SW_NEXT = 19;  // Touch switch (Profile Next)
-const uint8_t PIN_POT_WIPER = A0; // Analog A0
+const uint8_t PIN_SW_STROBE = 2;
+const uint8_t PIN_SW_MODE = 4;
+const uint8_t PIN_SW_PREV = 7;
+const uint8_t PIN_SW_NEXT = 8;
+const uint8_t PIN_POT_WIPER = A9;
 
 // --- EEPROM SETTINGS ---
 // Memory map calculation:
@@ -219,22 +219,21 @@ void setup() {
   }
 }
 
-// Fast port manipulation for strip pins {15, 14, 16, 10, 9, 8, 7, 4}
+// Fast port manipulation for strip pins {10, 16, 14, 15, 18, 19, 20, 21}
 void setStrips(uint8_t mask) {
-  // Clear all strips first (PB1, PB3, PB2, PB6, PB5, PB4, PE6, PD4)
-  PORTB &= ~((1<<1) | (1<<3) | (1<<2) | (1<<6) | (1<<5) | (1<<4));
-  PORTE &= ~(1<<6);
-  PORTD &= ~(1<<4);
+  // Clear all strips first (PB6, PB2, PB3, PB1, PF7, PF6, PF5, PF4)
+  PORTB &= ~((1<<6) | (1<<2) | (1<<3) | (1<<1));
+  PORTF &= ~((1<<7) | (1<<6) | (1<<5) | (1<<4));
   
   // Set active strips
-  if (mask & (1<<0)) PORTB |= (1<<1); // Pin 15
-  if (mask & (1<<1)) PORTB |= (1<<3); // Pin 14
-  if (mask & (1<<2)) PORTB |= (1<<2); // Pin 16
-  if (mask & (1<<3)) PORTB |= (1<<6); // Pin 10
-  if (mask & (1<<4)) PORTB |= (1<<5); // Pin 9
-  if (mask & (1<<5)) PORTB |= (1<<4); // Pin 8
-  if (mask & (1<<6)) PORTE |= (1<<6); // Pin 7
-  if (mask & (1<<7)) PORTD |= (1<<4); // Pin 4
+  if (mask & (1<<0)) PORTB |= (1<<6); // Pin 10
+  if (mask & (1<<1)) PORTB |= (1<<2); // Pin 16
+  if (mask & (1<<2)) PORTB |= (1<<3); // Pin 14
+  if (mask & (1<<3)) PORTB |= (1<<1); // Pin 15
+  if (mask & (1<<4)) PORTF |= (1<<7); // Pin 18 (A0)
+  if (mask & (1<<5)) PORTF |= (1<<6); // Pin 19 (A1)
+  if (mask & (1<<6)) PORTF |= (1<<5); // Pin 20 (A2)
+  if (mask & (1<<7)) PORTF |= (1<<4); // Pin 21 (A3)
 }
 
 // Software PWM Routine (255 steps)
@@ -245,8 +244,8 @@ void runSoftwarePWM(uint8_t r, uint8_t g, uint8_t b, uint16_t duration_us) {
   
   for (uint16_t c = 0; c < cycles; c++) {
     for (uint16_t step = 0; step < 255; step++) {
-      if (r > step) PORTD |= (1 << 0); else PORTD &= ~(1 << 0); // Pin 3 (R)
-      if (g > step) PORTC |= (1 << 6); else PORTC &= ~(1 << 6); // Pin 5 (G)
+      if (r > step) PORTC |= (1 << 6); else PORTC &= ~(1 << 6); // Pin 5 (R)
+      if (g > step) PORTD |= (1 << 0); else PORTD &= ~(1 << 0); // Pin 3 (G)
       if (b > step) PORTD |= (1 << 7); else PORTD &= ~(1 << 7); // Pin 6 (B)
       delayMicroseconds(2);
     }
