@@ -17,10 +17,10 @@ const uint8_t PIN_PWM_B = 6;
 const uint8_t NUM_STRIPS = 8;
 const uint8_t stripPins[NUM_STRIPS] = {10, 16, 14, 15, 18, 19, 20, 21};
 
-const uint8_t PIN_SW_STROBE = 2;
-const uint8_t PIN_SW_MODE = 4;
-const uint8_t PIN_SW_PREV = 7;
-const uint8_t PIN_SW_NEXT = 8;
+const uint8_t PIN_SW_STROBE = 8;
+const uint8_t PIN_SW_MODE = 7;
+const uint8_t PIN_SW_PREV = 4;
+const uint8_t PIN_SW_NEXT = 2;
 const uint8_t PIN_POT_WIPER = A9;
 
 // --- EEPROM SETTINGS ---
@@ -69,6 +69,8 @@ unsigned long lastDebounceTime = 0;
 uint8_t lastModeState = HIGH;
 uint8_t lastPrevState = HIGH;
 uint8_t lastNextState = HIGH;
+uint8_t lastStrobeState = HIGH;
+bool hardwareStrobeActive = false;
 bool isPreviewingPalette = false; // true = palette preview, false = profile preview (TDM)
 uint8_t prv_r = 0, prv_g = 0, prv_b = 0; // For software PWM preview
 bool isPreviewingStrobe = false;
@@ -400,8 +402,28 @@ void processWebUSBCommand(String cmd) {
 void loop() {
   unsigned long currentMillis = millis();
 
+  bool modeToggled = false, prevToggled = false, nextToggled = false;
+
+  if (currentMillis - lastDebounceTime > 50) {
+    uint8_t modeState = digitalRead(PIN_SW_MODE);
+    uint8_t prevState = digitalRead(PIN_SW_PREV);
+    uint8_t nextState = digitalRead(PIN_SW_NEXT);
+    uint8_t strobeState = digitalRead(PIN_SW_STROBE);
+
+    if (strobeState == LOW && lastStrobeState == HIGH) hardwareStrobeActive = !hardwareStrobeActive;
+    if (modeState == LOW && lastModeState == HIGH) modeToggled = true;
+    if (prevState == LOW && lastPrevState == HIGH) prevToggled = true;
+    if (nextState == LOW && lastNextState == HIGH) nextToggled = true;
+    
+    lastStrobeState = strobeState;
+    lastModeState = modeState;
+    lastPrevState = prevState;
+    lastNextState = nextState;
+    lastDebounceTime = currentMillis;
+  }
+
   bool strobeActive = true;
-  if ((!configMode && digitalRead(PIN_SW_STROBE) == LOW) || (configMode && isPreviewingStrobe)) { 
+  if ((!configMode && hardwareStrobeActive) || (configMode && isPreviewingStrobe)) { 
     uint32_t periodMs = 1000 / (miscConfig.strobeFreq > 0 ? miscConfig.strobeFreq : 1);
     uint32_t onTimeMs = (periodMs * miscConfig.strobeDuty) / 100;
     if ((currentMillis % periodMs) >= onTimeMs) strobeActive = false;
@@ -413,18 +435,9 @@ void loop() {
       processWebUSBCommand(cmd);
     }
 
-    uint8_t prevState = digitalRead(PIN_SW_PREV);
-    uint8_t nextState = digitalRead(PIN_SW_NEXT);
-
-    if (currentMillis - lastDebounceTime > 50) {
-      if ((prevState == LOW && lastPrevState == HIGH) || 
-          (nextState == LOW && lastNextState == HIGH)) {
-        void(* resetFunc) (void) = 0;
-        resetFunc();
-      }
-      lastPrevState = prevState;
-      lastNextState = nextState;
-      lastDebounceTime = currentMillis;
+    if (prevToggled || nextToggled) {
+      void(* resetFunc) (void) = 0;
+      resetFunc();
     }
 
     if (!isPreviewingPalette) {
@@ -436,38 +449,28 @@ void loop() {
   } 
   else {
     // NORMAL MODE
-    uint8_t modeState = digitalRead(PIN_SW_MODE);
-    uint8_t prevState = digitalRead(PIN_SW_PREV);
-    uint8_t nextState = digitalRead(PIN_SW_NEXT);
-
-    if (currentMillis - lastDebounceTime > 50) {
-      if (modeState == LOW && lastModeState == HIGH) {
-        currentMode = (currentMode + 1) % 2; 
+    if (modeToggled) {
+      currentMode = (currentMode + 1) % 2; 
+    }
+    if (prevToggled) {
+      uint8_t nextIdx = currentProfileIdx;
+      for(int i=0; i<NUM_PROFILES; i++) {
+        nextIdx = (nextIdx > 0) ? nextIdx - 1 : NUM_PROFILES - 1;
+        if(profiles[nextIdx].isDefined) break;
       }
-      if (prevState == LOW && lastPrevState == HIGH) {
-        uint8_t nextIdx = currentProfileIdx;
-        for(int i=0; i<NUM_PROFILES; i++) {
-          nextIdx = (nextIdx > 0) ? nextIdx - 1 : NUM_PROFILES - 1;
-          if(profiles[nextIdx].isDefined) break;
-        }
-        currentProfileIdx = nextIdx;
-        lastProfileSwitchTime = currentMillis;
-        pendingProfileSave = true;
+      currentProfileIdx = nextIdx;
+      lastProfileSwitchTime = currentMillis;
+      pendingProfileSave = true;
+    }
+    if (nextToggled) {
+      uint8_t nextIdx = currentProfileIdx;
+      for(int i=0; i<NUM_PROFILES; i++) {
+        nextIdx = (nextIdx + 1) % NUM_PROFILES;
+        if(profiles[nextIdx].isDefined) break;
       }
-      if (nextState == LOW && lastNextState == HIGH) {
-        uint8_t nextIdx = currentProfileIdx;
-        for(int i=0; i<NUM_PROFILES; i++) {
-          nextIdx = (nextIdx + 1) % NUM_PROFILES;
-          if(profiles[nextIdx].isDefined) break;
-        }
-        currentProfileIdx = nextIdx;
-        lastProfileSwitchTime = currentMillis;
-        pendingProfileSave = true;
-      }
-      lastModeState = modeState;
-      lastPrevState = prevState;
-      lastNextState = nextState;
-      lastDebounceTime = currentMillis;
+      currentProfileIdx = nextIdx;
+      lastProfileSwitchTime = currentMillis;
+      pendingProfileSave = true;
     }
 
     if (pendingProfileSave && (currentMillis - lastProfileSwitchTime >= 3000)) {
@@ -481,10 +484,17 @@ void loop() {
 
     uint8_t wiperMask = 0xFF;
     if (currentMode == 1) { 
-      int speedDelay = map(analogRead(PIN_POT_WIPER), 0, 1023, 20, 200); 
-      int step = (currentMillis / speedDelay) % (NUM_STRIPS * 2);
-      if (step < NUM_STRIPS) wiperMask = (1 << (step + 1)) - 1;
-      else wiperMask = ~((1 << ((step - NUM_STRIPS) + 1)) - 1);
+      static unsigned long lastWiperUpdate = 0;
+      static uint8_t wiperStep = 0;
+      int speedDelay = map(analogRead(PIN_POT_WIPER), 0, 1023, 200, 20); 
+      
+      if (currentMillis - lastWiperUpdate >= speedDelay) {
+        wiperStep = (wiperStep + 1) % (NUM_STRIPS * 2);
+        lastWiperUpdate = currentMillis;
+      }
+
+      if (wiperStep < NUM_STRIPS) wiperMask = (1 << (wiperStep + 1)) - 1;
+      else wiperMask = ~((1 << ((wiperStep - NUM_STRIPS) + 1)) - 1);
     }
     
     runTDM(strobeActive, wiperMask, currentProfileIdx);
