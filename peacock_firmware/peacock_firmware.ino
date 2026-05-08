@@ -83,9 +83,12 @@ struct MiscConfig {
   uint8_t defaultProfile; // 0-8
   uint8_t defaultPalette; // 0-15
   uint8_t useProfile;     // 1 = profile, 0 = palette
+  uint8_t defaultMode;    // 0 = Solid, 1-5 = Animation
+  uint8_t defaultStrobe;  // 1 = ON, 0 = OFF
+  uint8_t lastAnimMode;   // 1-5
 } miscConfig;
 
-#define SWITCH_DELAY 1000
+#define SAVE_DELAY 1500
 
 enum SelectionState {
   SEL_NONE = 0,
@@ -96,6 +99,9 @@ SelectionState currentSelectionState = SEL_NONE;
 unsigned long lastSelectionTime = 0;
 uint8_t currentPaletteIdx = 0;
 bool useProfileCurrent = true;
+
+bool pendingStateSave = false;
+unsigned long lastStateChangeTime = 0;
 
 // Setup WebUSB
 WebUSB WebUSBSerial(1 /* https:// */, "hmkrl.github.io/ota");
@@ -125,6 +131,9 @@ void loadFromEEPROM() {
     miscConfig.defaultProfile = 0;
     miscConfig.defaultPalette = 0;
     miscConfig.useProfile = 1;
+    miscConfig.defaultMode = 0;
+    miscConfig.defaultStrobe = 0;
+    miscConfig.lastAnimMode = 1;
     saveToEEPROM();
   } else {
     EEPROM.get(EEPROM_ADDR_PALETTE, palette);
@@ -136,7 +145,13 @@ void loadFromEEPROM() {
       miscConfig.defaultProfile = 0;
       miscConfig.defaultPalette = 0;
       miscConfig.useProfile = 1;
+      miscConfig.defaultMode = 0;
+      miscConfig.defaultStrobe = 0;
+      miscConfig.lastAnimMode = 1;
     }
+    if (miscConfig.defaultMode == 255) miscConfig.defaultMode = 0;
+    if (miscConfig.defaultStrobe == 255) miscConfig.defaultStrobe = 0;
+    if (miscConfig.lastAnimMode == 255 || miscConfig.lastAnimMode == 0 || miscConfig.lastAnimMode > 5) miscConfig.lastAnimMode = 1;
   }
 }
 
@@ -235,6 +250,8 @@ void setup() {
   currentProfileIdx = miscConfig.defaultProfile;
   currentPaletteIdx = miscConfig.defaultPalette;
   useProfileCurrent = (miscConfig.useProfile == 1);
+  currentMode = miscConfig.defaultMode;
+  hardwareStrobeActive = (miscConfig.defaultStrobe == 1);
 
   if (digitalRead(PIN_SW_MODE) == LOW) {
     configMode = true;
@@ -493,10 +510,14 @@ void handleInputs() {
 
     if (strobeState == LOW && lastStrobeState == HIGH) {
       if (!configMode && currentMode > 0) {
-        strobeAnimToggled = true;
+        miscConfig.lastAnimMode = currentMode;
+        currentMode = 0;
+        hardwareStrobeActive = true;
       } else {
         hardwareStrobeActive = !hardwareStrobeActive;
       }
+      pendingStateSave = true;
+      lastStateChangeTime = currentMillis;
     }
     if (modeState == LOW && lastModeState == HIGH) modeToggled = true;
     if (prevState == LOW && lastPrevState == HIGH) prevToggled = true;
@@ -512,58 +533,70 @@ void handleInputs() {
 
 void processNormalModeInputs() {
   if (modeToggled) {
-    if (currentMode == 0) currentMode = 1; 
-    else currentMode = 0; 
-    currentSelectionState = SEL_NONE; // Exit selection
-  }
-  
-  if (strobeAnimToggled) {
-    if (currentMode > 0) {
-      currentMode = (currentMode < 3) ? currentMode + 1 : 1;
+    if (currentMode == 0) {
+      currentMode = miscConfig.lastAnimMode; 
+      hardwareStrobeActive = false;
     }
+    else {
+      miscConfig.lastAnimMode = currentMode;
+      currentMode = 0; 
+    }
+    currentSelectionState = SEL_NONE; // Exit selection
+    pendingStateSave = true;
+    lastStateChangeTime = currentMillis;
   }
   
   if (prevToggled || nextToggled) {
-    if (currentSelectionState == SEL_NONE) {
+    pendingStateSave = true;
+    lastStateChangeTime = currentMillis;
+    
+    if (currentMode > 0) {
       if (nextToggled) {
-        currentSelectionState = SEL_PROFILE;
-        useProfileCurrent = true;
+        currentMode = (currentMode < 5) ? currentMode + 1 : 1;
       } else if (prevToggled) {
-        currentSelectionState = SEL_PALETTE;
+        currentMode = (currentMode > 1) ? currentMode - 1 : 5;
+      }
+      miscConfig.lastAnimMode = currentMode;
+    } else {
+      if (currentSelectionState == SEL_NONE) {
+        if (nextToggled) {
+          currentSelectionState = SEL_PROFILE;
+          useProfileCurrent = true;
+        } else if (prevToggled) {
+          currentSelectionState = SEL_PALETTE;
+          useProfileCurrent = false;
+        }
+      } else if (currentSelectionState == SEL_PROFILE) {
+        uint8_t nextIdx = currentProfileIdx;
+        for (int i = 0; i <= NUM_PROFILES; i++) {
+          if (prevToggled) {
+            nextIdx = (nextIdx > 0) ? nextIdx - 1 : NUM_PROFILES;
+          } else {
+            nextIdx = (nextIdx + 1) % (NUM_PROFILES + 1);
+          }
+          if (nextIdx == NUM_PROFILES || profiles[nextIdx].isDefined) break;
+        }
+        currentProfileIdx = nextIdx;
+        useProfileCurrent = true;
+      } else if (currentSelectionState == SEL_PALETTE) {
+        uint8_t nextIdx = currentPaletteIdx;
+        for (int i = 0; i < NUM_PALETTE; i++) {
+          if (prevToggled) {
+            nextIdx = (nextIdx > 0) ? nextIdx - 1 : NUM_PALETTE - 1;
+          } else {
+            nextIdx = (nextIdx + 1) % NUM_PALETTE;
+          }
+          if (palette[nextIdx].isDefined) break;
+        }
+        currentPaletteIdx = nextIdx;
         useProfileCurrent = false;
       }
-      lastSelectionTime = currentMillis;
-    } else if (currentSelectionState == SEL_PROFILE) {
-      uint8_t nextIdx = currentProfileIdx;
-      for (int i = 0; i <= NUM_PROFILES; i++) {
-        if (prevToggled) {
-          nextIdx = (nextIdx > 0) ? nextIdx - 1 : NUM_PROFILES;
-        } else {
-          nextIdx = (nextIdx + 1) % (NUM_PROFILES + 1);
-        }
-        if (nextIdx == NUM_PROFILES || profiles[nextIdx].isDefined) break;
-      }
-      currentProfileIdx = nextIdx;
-      useProfileCurrent = true;
-      lastSelectionTime = currentMillis;
-    } else if (currentSelectionState == SEL_PALETTE) {
-      uint8_t nextIdx = currentPaletteIdx;
-      for (int i = 0; i < NUM_PALETTE; i++) {
-        if (prevToggled) {
-          nextIdx = (nextIdx > 0) ? nextIdx - 1 : NUM_PALETTE - 1;
-        } else {
-          nextIdx = (nextIdx + 1) % NUM_PALETTE;
-        }
-        if (palette[nextIdx].isDefined) break;
-      }
-      currentPaletteIdx = nextIdx;
-      useProfileCurrent = false;
-      lastSelectionTime = currentMillis;
     }
   }
 
-  if (currentSelectionState != SEL_NONE && (currentMillis - lastSelectionTime >= SWITCH_DELAY)) {
+  if (pendingStateSave && (currentMillis - lastStateChangeTime >= SAVE_DELAY)) {
     currentSelectionState = SEL_NONE;
+    pendingStateSave = false;
     bool changed = false;
     if (miscConfig.defaultProfile != currentProfileIdx) {
       miscConfig.defaultProfile = currentProfileIdx;
@@ -577,9 +610,18 @@ void processNormalModeInputs() {
       miscConfig.useProfile = (useProfileCurrent ? 1 : 0);
       changed = true;
     }
+    if (miscConfig.defaultMode != currentMode) {
+      miscConfig.defaultMode = currentMode;
+      changed = true;
+    }
+    if (miscConfig.defaultStrobe != (hardwareStrobeActive ? 1 : 0)) {
+      miscConfig.defaultStrobe = (hardwareStrobeActive ? 1 : 0);
+      changed = true;
+    }
+    
     if (changed) {
       EEPROM.put(EEPROM_ADDR_MISC, miscConfig);
-      logDebug("Auto-saved config");
+      logDebug("Auto-saved all state");
     }
   }
 }
@@ -605,7 +647,23 @@ void renderMode(bool strobeActive) {
     };
     runTDM(strobeActive, pendulumMasks[pendulumStep], currentProfileIdx);
   }
-  else if (currentMode == 2) { // Wiper
+  else if (currentMode == 2) { // Meteor / Chase (單向流星)
+    static unsigned long lastMeteorUpdate = 0;
+    static uint8_t meteorStep = 0;
+    int speedDelay = map(analogRead(PIN_POT_WIPER), 0, 1023, 100, 10); 
+    
+    if (currentMillis - lastMeteorUpdate >= speedDelay) {
+      meteorStep = (meteorStep + 1) % 12;
+      lastMeteorUpdate = currentMillis;
+    }
+    
+    const uint8_t meteorMasks[12] = {
+      0x01, 0x03, 0x07, 0x0E, 0x1C, 0x38, 
+      0x70, 0xE0, 0xC0, 0x80, 0x00, 0x00
+    };
+    runTDM(strobeActive, meteorMasks[meteorStep], currentProfileIdx);
+  }
+  else if (currentMode == 3) { // Wiper
     static unsigned long lastWiperUpdate = 0;
     static uint8_t wiperStep = 0;
     uint8_t wiperMask = 0xFF;
@@ -621,10 +679,47 @@ void renderMode(bool strobeActive) {
     
     runTDM(strobeActive, wiperMask, currentProfileIdx);
   }
-  else if (currentMode == 3) { // Peacock Expand (Center-Out)
+  else if (currentMode == 4) { // Tetris Stack (疊加積木)
+    static unsigned long lastTetrisUpdate = 0;
+    static int fillLevel = 7;
+    static int fallingDot = 0;
+    static int pauseCounter = 0;
+    int speedDelay = map(analogRead(PIN_POT_WIPER), 0, 1023, 100, 15); 
+    
+    uint8_t tetrisMask = 0;
+    if (pauseCounter > 0) {
+      tetrisMask = 0xFF; // keep full during pause
+    } else {
+      for (int i = 7; i > fillLevel; i--) {
+        tetrisMask |= (1 << i);
+      }
+      tetrisMask |= (1 << fallingDot);
+    }
+
+    if (currentMillis - lastTetrisUpdate >= speedDelay) {
+      lastTetrisUpdate = currentMillis;
+      if (pauseCounter > 0) {
+        pauseCounter--;
+        if (pauseCounter == 0) {
+          fillLevel = 7;
+          fallingDot = 0;
+        }
+      } else {
+        fallingDot++;
+        if (fallingDot >= fillLevel) {
+          fillLevel--;
+          fallingDot = 0;
+          if (fillLevel < 0) {
+            pauseCounter = 4; // pause for 4 steps when full
+          }
+        }
+      }
+    }
+    runTDM(strobeActive, tetrisMask, currentProfileIdx);
+  }
+  else if (currentMode == 5) { // Peacock Expand (Center-Out)
     static unsigned long lastExpandUpdate = 0;
     static uint8_t expandStep = 0;
-    // Wiper has 16 steps at max 200ms = 3200ms cycle. Expand has 6 steps, 320ms * 5 = 1600ms or so.
     int speedDelay = map(analogRead(PIN_POT_WIPER), 0, 1023, 320, 20); 
     
     if (currentMillis - lastExpandUpdate >= speedDelay) {
