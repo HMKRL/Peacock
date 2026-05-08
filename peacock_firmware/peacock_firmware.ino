@@ -159,15 +159,18 @@ void logDebug(String msg) {
   if (!verboseDebug) return;
   String out = "DBG:" + msg;
   WebUSBSerial.println(out);
+  WebUSBSerial.flush();
   if (Serial) {
     Serial.println(out);
   }
 }
 
-// Format: PAL:r,g,b,name,isDef|r,g,b,name,isDef...
+// Format: PAL:idx,r,g,b,name,isDef
 void sendPaletteToWeb() {
-  WebUSBSerial.print("PAL:");
   for (uint8_t i = 0; i < NUM_PALETTE; i++) {
+    WebUSBSerial.print("PAL:");
+    WebUSBSerial.print(i);
+    WebUSBSerial.print(",");
     char hex[7];
     sprintf(hex, "%02X%02X%02X", palette[i].r, palette[i].g, palette[i].b);
     WebUSBSerial.print(hex);
@@ -175,9 +178,8 @@ void sendPaletteToWeb() {
     WebUSBSerial.print(palette[i].name);
     WebUSBSerial.print(",");
     WebUSBSerial.print(palette[i].isDefined);
-    if (i < NUM_PALETTE - 1) WebUSBSerial.print("|");
+    WebUSBSerial.print("\n");
   }
-  WebUSBSerial.print("\n");
   WebUSBSerial.flush();
 }
 
@@ -231,6 +233,8 @@ void setup() {
   
   loadFromEEPROM();
   currentProfileIdx = miscConfig.defaultProfile;
+  currentPaletteIdx = miscConfig.defaultPalette;
+  useProfileCurrent = (miscConfig.useProfile == 1);
 
   if (digitalRead(PIN_SW_MODE) == LOW) {
     configMode = true;
@@ -385,6 +389,7 @@ void processWebUSBCommand(String cmd) {
     verboseDebug = (cmd.substring(8).toInt() == 1);
     String msg = verboseDebug ? "DBG:Verbose Debug Enabled" : "DBG:Verbose Debug Disabled";
     WebUSBSerial.println(msg);
+    WebUSBSerial.flush();
     if (Serial) Serial.println(msg);
   }
   else if (cmd.startsWith("SAV_PAL:")) {
@@ -463,6 +468,7 @@ void processWebUSBCommand(String cmd) {
   else if (cmd == "COMMIT_EEPROM") {
     saveToEEPROM();
     WebUSBSerial.println("OK:SAVED");
+    WebUSBSerial.flush();
     logDebug("EEPROM Written");
   }
 }
