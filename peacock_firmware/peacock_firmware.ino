@@ -32,7 +32,7 @@ const uint8_t PIN_POT_WIPER = A9;
 // Total = 548 bytes (ATmega32U4 has 1KB EEPROM)
 
 const int EEPROM_ADDR_MAGIC = 0;
-const uint8_t EEPROM_MAGIC_BYTE = 0xAC; // Changed to trigger re-init and clear corrupted Profile 4
+const uint8_t EEPROM_MAGIC_BYTE = 0xAE; // Changed to trigger re-init
 const int EEPROM_ADDR_PALETTE = 1;
 const int EEPROM_ADDR_PROFILES = 300;
 const int EEPROM_ADDR_MISC = 600;
@@ -80,8 +80,22 @@ bool pendingProfileSave = false;
 struct MiscConfig {
   uint8_t strobeFreq;     // Hz
   uint8_t strobeDuty;     // %
-  uint8_t defaultProfile; // 0-7
+  uint8_t defaultProfile; // 0-8
+  uint8_t defaultPalette; // 0-15
+  uint8_t useProfile;     // 1 = profile, 0 = palette
 } miscConfig;
+
+#define SWITCH_DELAY 1000
+
+enum SelectionState {
+  SEL_NONE = 0,
+  SEL_PROFILE = 1,
+  SEL_PALETTE = 2
+};
+SelectionState currentSelectionState = SEL_NONE;
+unsigned long lastSelectionTime = 0;
+uint8_t currentPaletteIdx = 0;
+bool useProfileCurrent = true;
 
 // Setup WebUSB
 WebUSB WebUSBSerial(1 /* https:// */, "hmkrl.github.io/ota");
@@ -109,15 +123,19 @@ void loadFromEEPROM() {
     miscConfig.strobeFreq = 20;
     miscConfig.strobeDuty = 60;
     miscConfig.defaultProfile = 0;
+    miscConfig.defaultPalette = 0;
+    miscConfig.useProfile = 1;
     saveToEEPROM();
   } else {
     EEPROM.get(EEPROM_ADDR_PALETTE, palette);
     EEPROM.get(EEPROM_ADDR_PROFILES, profiles);
     EEPROM.get(EEPROM_ADDR_MISC, miscConfig);
-    if (miscConfig.strobeFreq == 0 || miscConfig.strobeFreq > 100 || miscConfig.strobeDuty == 0 || miscConfig.strobeDuty > 100 || miscConfig.defaultProfile >= NUM_PROFILES) {
+    if (miscConfig.strobeFreq == 0 || miscConfig.strobeFreq > 100 || miscConfig.strobeDuty == 0 || miscConfig.strobeDuty > 100 || miscConfig.defaultProfile > NUM_PROFILES) {
       miscConfig.strobeFreq = 20;
       miscConfig.strobeDuty = 60;
       miscConfig.defaultProfile = 0;
+      miscConfig.defaultPalette = 0;
+      miscConfig.useProfile = 1;
     }
   }
 }
@@ -186,7 +204,7 @@ void sendProfileToWeb(uint8_t pIdx) {
 }
 
 void sendMiscToWeb() {
-  String msg = "MSC:" + String(miscConfig.strobeFreq) + "," + String(miscConfig.strobeDuty) + "," + String(miscConfig.defaultProfile);
+  String msg = "MSC:" + String(miscConfig.strobeFreq) + "," + String(miscConfig.strobeDuty) + "," + String(miscConfig.defaultProfile) + "," + String(miscConfig.defaultPalette) + "," + String(miscConfig.useProfile);
   WebUSBSerial.println(msg);
   WebUSBSerial.flush();
 }
@@ -266,25 +284,67 @@ void runTDM(bool strobeMaskActive, uint8_t wiperMask, uint8_t targetProfile) {
     return;
   }
 
+  uint8_t r_rb = 0, g_rb = 0, b_rb = 0;
+  bool isPaletteColor = false;
+  if (!useProfileCurrent) {
+    if (currentPaletteIdx < NUM_PALETTE) {
+      r_rb = palette[currentPaletteIdx].r;
+      g_rb = palette[currentPaletteIdx].g;
+      b_rb = palette[currentPaletteIdx].b;
+      isPaletteColor = true;
+    }
+  }
+  else if (targetProfile == NUM_PROFILES) {
+    isPaletteColor = true;
+    static float rainbowStepFloat = 0;
+    static unsigned long lastRainbowUpdate = 0;
+    unsigned long m = millis();
+    if (lastRainbowUpdate == 0) lastRainbowUpdate = m;
+    unsigned long dt = m - lastRainbowUpdate;
+    lastRainbowUpdate = m;
+    
+    uint32_t cycleTimeMs = map(analogRead(PIN_POT_WIPER), 0, 1023, 10000, 500); 
+    rainbowStepFloat += (1536.0 / cycleTimeMs) * dt;
+    if (rainbowStepFloat >= 1536.0) rainbowStepFloat -= 1536.0;
+    
+    uint16_t rainbowStep = (uint16_t)rainbowStepFloat;
+    uint8_t phase = rainbowStep / 256;
+    uint8_t val = rainbowStep % 256;
+    switch(phase) {
+      case 0: r_rb = 255; g_rb = val; b_rb = 0; break;
+      case 1: r_rb = 255 - val; g_rb = 255; b_rb = 0; break;
+      case 2: r_rb = 0; g_rb = 255; b_rb = val; break;
+      case 3: r_rb = 0; g_rb = 255 - val; b_rb = 255; break;
+      case 4: r_rb = val; g_rb = 0; b_rb = 255; break;
+      case 5: r_rb = 255; g_rb = 0; b_rb = 255 - val; break;
+    }
+  }
+
   for (uint8_t g = 0; g < NUM_STRIPS; g++) {
     bool groupHasStrips = false;
     uint8_t activeStrips = 0;
     
     for (uint8_t s = 0; s < NUM_STRIPS; s++) {
-      if (profiles[targetProfile].stripGroups[s] == g && bitRead(wiperMask, s)) {
-        bitSet(activeStrips, s);
-        groupHasStrips = true;
+      if (!useProfileCurrent || targetProfile == NUM_PROFILES || profiles[targetProfile].stripGroups[s] == g) {
+        if (bitRead(wiperMask, s)) {
+          bitSet(activeStrips, s);
+          groupHasStrips = true;
+        }
       }
     }
 
     if (groupHasStrips) {
       setStrips(activeStrips);
-
-      uint8_t palIdx = profiles[targetProfile].groupColors[g];
-      if (palIdx < NUM_PALETTE) {
-        runSoftwarePWM(palette[palIdx].r, palette[palIdx].g, palette[palIdx].b, 2550);
+      if (isPaletteColor) {
+        runSoftwarePWM(r_rb, g_rb, b_rb, 2550);
+        break; // Palette applies to all active strips uniformly, break out of group loop early
       } else {
-        runSoftwarePWM(0, 0, 0, 2550);
+        uint8_t palIdx = profiles[targetProfile].groupColors[g];
+        if (palIdx < NUM_PALETTE) {
+          runSoftwarePWM(palette[palIdx].r, palette[palIdx].g, palette[palIdx].b, 2550);
+        } else {
+          runSoftwarePWM(0, 0, 0, 2550);
+        }
       }
     }
   }
@@ -382,10 +442,18 @@ void processWebUSBCommand(String cmd) {
     String data = cmd.substring(8);
     int c1 = data.indexOf(',');
     int c2 = data.indexOf(',', c1 + 1);
+    int c3 = data.indexOf(',', c2 + 1);
+    int c4 = data.indexOf(',', c3 + 1);
     if (c1 > 0 && c2 > 0) {
       miscConfig.strobeFreq = data.substring(0, c1).toInt();
       miscConfig.strobeDuty = data.substring(c1 + 1, c2).toInt();
-      miscConfig.defaultProfile = data.substring(c2 + 1).toInt();
+      if (c3 > 0) {
+        miscConfig.defaultProfile = data.substring(c2 + 1, c3).toInt();
+        miscConfig.defaultPalette = data.substring(c3 + 1, c4).toInt();
+        miscConfig.useProfile = data.substring(c4 + 1).toInt();
+      } else {
+        miscConfig.defaultProfile = data.substring(c2 + 1).toInt();
+      }
       logDebug("Rx Misc");
     }
   }
@@ -399,10 +467,17 @@ void processWebUSBCommand(String cmd) {
   }
 }
 
-void loop() {
-  unsigned long currentMillis = millis();
+bool modeToggled = false;
+bool prevToggled = false;
+bool nextToggled = false;
+bool strobeAnimToggled = false;
+unsigned long currentMillis = 0;
 
-  bool modeToggled = false, prevToggled = false, nextToggled = false;
+void handleInputs() {
+  modeToggled = false;
+  prevToggled = false;
+  nextToggled = false;
+  strobeAnimToggled = false;
 
   if (currentMillis - lastDebounceTime > 50) {
     uint8_t modeState = digitalRead(PIN_SW_MODE);
@@ -410,7 +485,13 @@ void loop() {
     uint8_t nextState = digitalRead(PIN_SW_NEXT);
     uint8_t strobeState = digitalRead(PIN_SW_STROBE);
 
-    if (strobeState == LOW && lastStrobeState == HIGH) hardwareStrobeActive = !hardwareStrobeActive;
+    if (strobeState == LOW && lastStrobeState == HIGH) {
+      if (!configMode && currentMode > 0) {
+        strobeAnimToggled = true;
+      } else {
+        hardwareStrobeActive = !hardwareStrobeActive;
+      }
+    }
     if (modeState == LOW && lastModeState == HIGH) modeToggled = true;
     if (prevState == LOW && lastPrevState == HIGH) prevToggled = true;
     if (nextState == LOW && lastNextState == HIGH) nextToggled = true;
@@ -421,9 +502,148 @@ void loop() {
     lastNextState = nextState;
     lastDebounceTime = currentMillis;
   }
+}
+
+void processNormalModeInputs() {
+  if (modeToggled) {
+    if (currentMode == 0) currentMode = 1; 
+    else currentMode = 0; 
+    currentSelectionState = SEL_NONE; // Exit selection
+  }
+  
+  if (strobeAnimToggled) {
+    if (currentMode > 0) {
+      currentMode = (currentMode < 3) ? currentMode + 1 : 1;
+    }
+  }
+  
+  if (prevToggled || nextToggled) {
+    if (currentSelectionState == SEL_NONE) {
+      if (nextToggled) {
+        currentSelectionState = SEL_PROFILE;
+        useProfileCurrent = true;
+      } else if (prevToggled) {
+        currentSelectionState = SEL_PALETTE;
+        useProfileCurrent = false;
+      }
+      lastSelectionTime = currentMillis;
+    } else if (currentSelectionState == SEL_PROFILE) {
+      uint8_t nextIdx = currentProfileIdx;
+      for (int i = 0; i <= NUM_PROFILES; i++) {
+        if (prevToggled) {
+          nextIdx = (nextIdx > 0) ? nextIdx - 1 : NUM_PROFILES;
+        } else {
+          nextIdx = (nextIdx + 1) % (NUM_PROFILES + 1);
+        }
+        if (nextIdx == NUM_PROFILES || profiles[nextIdx].isDefined) break;
+      }
+      currentProfileIdx = nextIdx;
+      useProfileCurrent = true;
+      lastSelectionTime = currentMillis;
+    } else if (currentSelectionState == SEL_PALETTE) {
+      uint8_t nextIdx = currentPaletteIdx;
+      for (int i = 0; i < NUM_PALETTE; i++) {
+        if (prevToggled) {
+          nextIdx = (nextIdx > 0) ? nextIdx - 1 : NUM_PALETTE - 1;
+        } else {
+          nextIdx = (nextIdx + 1) % NUM_PALETTE;
+        }
+        if (palette[nextIdx].isDefined) break;
+      }
+      currentPaletteIdx = nextIdx;
+      useProfileCurrent = false;
+      lastSelectionTime = currentMillis;
+    }
+  }
+
+  if (currentSelectionState != SEL_NONE && (currentMillis - lastSelectionTime >= SWITCH_DELAY)) {
+    currentSelectionState = SEL_NONE;
+    bool changed = false;
+    if (miscConfig.defaultProfile != currentProfileIdx) {
+      miscConfig.defaultProfile = currentProfileIdx;
+      changed = true;
+    }
+    if (miscConfig.defaultPalette != currentPaletteIdx) {
+      miscConfig.defaultPalette = currentPaletteIdx;
+      changed = true;
+    }
+    if (miscConfig.useProfile != (useProfileCurrent ? 1 : 0)) {
+      miscConfig.useProfile = (useProfileCurrent ? 1 : 0);
+      changed = true;
+    }
+    if (changed) {
+      EEPROM.put(EEPROM_ADDR_MISC, miscConfig);
+      logDebug("Auto-saved config");
+    }
+  }
+}
+
+void renderMode(bool strobeActive) {
+  if (currentMode == 0) { // Solid
+    runTDM(strobeActive, 0xFF, currentProfileIdx);
+  }
+  else if (currentMode == 1) { // Pendulum (Swing)
+    static unsigned long lastPendulumUpdate = 0;
+    static uint8_t pendulumStep = 0;
+    // 22 steps. To match Wiper total cycle time (max 3200ms), 3200 / 22 ~= 145ms.
+    int speedDelay = map(analogRead(PIN_POT_WIPER), 0, 1023, 145, 15); 
+    
+    if (currentMillis - lastPendulumUpdate >= speedDelay) {
+      pendulumStep = (pendulumStep + 1) % 22;
+      lastPendulumUpdate = currentMillis;
+    }
+    
+    const uint8_t pendulumMasks[22] = {
+      0x00, 0x01, 0x03, 0x07, 0x0E, 0x1C, 0x38, 0x70, 0xE0, 0xC0, 0x80,
+      0x00, 0x80, 0xC0, 0xE0, 0x70, 0x38, 0x1C, 0x0E, 0x07, 0x03, 0x01
+    };
+    runTDM(strobeActive, pendulumMasks[pendulumStep], currentProfileIdx);
+  }
+  else if (currentMode == 2) { // Wiper
+    static unsigned long lastWiperUpdate = 0;
+    static uint8_t wiperStep = 0;
+    uint8_t wiperMask = 0xFF;
+    int speedDelay = map(analogRead(PIN_POT_WIPER), 0, 1023, 200, 20); 
+    
+    if (currentMillis - lastWiperUpdate >= speedDelay) {
+      wiperStep = (wiperStep + 1) % (NUM_STRIPS * 2);
+      lastWiperUpdate = currentMillis;
+    }
+
+    if (wiperStep < NUM_STRIPS) wiperMask = (1 << (wiperStep + 1)) - 1;
+    else wiperMask = ~((1 << ((wiperStep - NUM_STRIPS) + 1)) - 1);
+    
+    runTDM(strobeActive, wiperMask, currentProfileIdx);
+  }
+  else if (currentMode == 3) { // Peacock Expand (Center-Out)
+    static unsigned long lastExpandUpdate = 0;
+    static uint8_t expandStep = 0;
+    // Wiper has 16 steps at max 200ms = 3200ms cycle. Expand has 6 steps, 320ms * 5 = 1600ms or so.
+    int speedDelay = map(analogRead(PIN_POT_WIPER), 0, 1023, 320, 20); 
+    
+    if (currentMillis - lastExpandUpdate >= speedDelay) {
+      expandStep = (expandStep + 1) % 6; // 0, 1, 2, 3, 4, 5
+      lastExpandUpdate = currentMillis;
+    }
+    
+    // (3,4) -> 0x18 (00011000)
+    // (2,3,4,5) -> 0x3C (00111100)
+    // (1,2,5,6) -> 0x66 (01100110)
+    // (0,1,6,7) -> 0xC3 (11000011)
+    // (0,7) -> 0x81 (10000001)
+    // Pause -> 0x00 (00000000)
+    const uint8_t expandMasks[6] = {0x18, 0x3C, 0x66, 0xC3, 0x81, 0x00};
+    runTDM(strobeActive, expandMasks[expandStep], currentProfileIdx);
+  }
+}
+
+void loop() {
+  currentMillis = millis();
+
+  handleInputs();
 
   bool strobeActive = true;
-  if ((!configMode && hardwareStrobeActive) || (configMode && isPreviewingStrobe)) { 
+  if ((!configMode && hardwareStrobeActive && currentMode == 0) || (configMode && isPreviewingStrobe)) { 
     uint32_t periodMs = 1000 / (miscConfig.strobeFreq > 0 ? miscConfig.strobeFreq : 1);
     uint32_t onTimeMs = (periodMs * miscConfig.strobeDuty) / 100;
     if ((currentMillis % periodMs) >= onTimeMs) strobeActive = false;
@@ -448,55 +668,7 @@ void loop() {
     }
   } 
   else {
-    // NORMAL MODE
-    if (modeToggled) {
-      currentMode = (currentMode + 1) % 2; 
-    }
-    if (prevToggled) {
-      uint8_t nextIdx = currentProfileIdx;
-      for(int i=0; i<NUM_PROFILES; i++) {
-        nextIdx = (nextIdx > 0) ? nextIdx - 1 : NUM_PROFILES - 1;
-        if(profiles[nextIdx].isDefined) break;
-      }
-      currentProfileIdx = nextIdx;
-      lastProfileSwitchTime = currentMillis;
-      pendingProfileSave = true;
-    }
-    if (nextToggled) {
-      uint8_t nextIdx = currentProfileIdx;
-      for(int i=0; i<NUM_PROFILES; i++) {
-        nextIdx = (nextIdx + 1) % NUM_PROFILES;
-        if(profiles[nextIdx].isDefined) break;
-      }
-      currentProfileIdx = nextIdx;
-      lastProfileSwitchTime = currentMillis;
-      pendingProfileSave = true;
-    }
-
-    if (pendingProfileSave && (currentMillis - lastProfileSwitchTime >= 3000)) {
-      if (miscConfig.defaultProfile != currentProfileIdx) {
-        miscConfig.defaultProfile = currentProfileIdx;
-        EEPROM.put(EEPROM_ADDR_MISC, miscConfig);
-        logDebug("Auto-saved default profile");
-      }
-      pendingProfileSave = false;
-    }
-
-    uint8_t wiperMask = 0xFF;
-    if (currentMode == 1) { 
-      static unsigned long lastWiperUpdate = 0;
-      static uint8_t wiperStep = 0;
-      int speedDelay = map(analogRead(PIN_POT_WIPER), 0, 1023, 200, 20); 
-      
-      if (currentMillis - lastWiperUpdate >= speedDelay) {
-        wiperStep = (wiperStep + 1) % (NUM_STRIPS * 2);
-        lastWiperUpdate = currentMillis;
-      }
-
-      if (wiperStep < NUM_STRIPS) wiperMask = (1 << (wiperStep + 1)) - 1;
-      else wiperMask = ~((1 << ((wiperStep - NUM_STRIPS) + 1)) - 1);
-    }
-    
-    runTDM(strobeActive, wiperMask, currentProfileIdx);
+    processNormalModeInputs();
+    renderMode(strobeActive);
   }
 }
